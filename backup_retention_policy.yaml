@@ -1,0 +1,101 @@
+# snapshot-purger-namespaced.yaml
+
+# ==============================================================================
+#  RBAC -- Namespace-Scoped Permissions
+#  These resources grant permissions ONLY within <your-app-namespace>.
+# ==============================================================================
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: cassandra-snapshot-purger-sa
+  # DEPLOYMENT: This should be the namespace where snapshots are created.
+  namespace: apigee
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: cassandra-snapshot-purger-role
+  # SCOPE: This Role only exists in, and applies to, <your-app-namespace>.
+  namespace: apigee
+rules:
+- apiGroups: ["snapshot.storage.k8s.io"]
+  resources: ["volumesnapshots"]
+  verbs: ["get", "list", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cassandra-snapshot-purger-rb
+  namespace: apigee
+subjects:
+- kind: ServiceAccount
+  name: cassandra-snapshot-purger-sa
+  namespace: apigee
+roleRef:
+  kind: Role
+  name: cassandra-snapshot-purger-role
+  apiGroup: rbac.authorization.k8s.io
+
+# ==============================================================================
+#  CronJob -- The Scheduled Job (scoped to a single namespace)
+# ==============================================================================
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: cassandra-snapshot-purger
+  namespace: apigee
+spec:
+  # Run at 2:00 AM every day.
+  schedule: "0 2 * * *"
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          serviceAccountName: cassandra-snapshot-purger-sa
+          restartPolicy: OnFailure
+          containers:
+          - name: snapshot-purger
+            image: bitnami/kubectl:1.27
+            env:
+            - name: RETENTION_DAYS
+              value: "20"
+            - name: TARGET_NAMESPACE
+              value: "apigee"
+            command:
+            - /bin/sh
+            - -c
+            - |
+              echo "Starting snapshot purge for namespace: $TARGET_NAMESPACE"
+              
+              cutoff_sec=$(date -d "-$RETENTION_DAYS days" +%s)
+              
+              echo "Retention period: $RETENTION_DAYS days."
+              echo "Purging snapshots created before: $(date -d @$cutoff_sec)"
+              
+              # Get snapshots and pipe the output to the while loop
+              kubectl get volumesnapshot -n "$TARGET_NAMESPACE" -o go-template='{{range .items}}{{.metadata.creationTimestamp}}{{"\t"}}{{.metadata.name}}{{"\n"}}{{end}}' | \
+              # --- FIX: Read the whole line at once ---
+              while IFS= read -r line; do
+                # --- FIX: Use 'cut' to reliably parse tab-separated fields ---
+                creation_timestamp=$(echo "$line" | cut -f1)
+                snapshot_name=$(echo "$line" | cut -f2)
+                
+                # Check if parsing was successful before proceeding
+                if [ -z "$creation_timestamp" ] || [ -z "$snapshot_name" ]; then
+                  echo "WARNING: Could not parse line: $line"
+                  continue
+                fi
+
+                snapshot_sec=$(date -d "$creation_timestamp" +%s)
+                
+                if [ "$snapshot_sec" -lt "$cutoff_sec" ]; then
+                  echo "DELETING: Snapshot '$snapshot_name' in namespace '$TARGET_NAMESPACE' (created on $creation_timestamp)"
+                  kubectl delete volumesnapshot "$snapshot_name" -n "$TARGET_NAMESPACE"
+                else
+                  echo "KEEPING: Snapshot '$snapshot_name' in namespace '$TARGET_NAMESPACE' (created on $creation_timestamp)"
+                fi
+              done
+              
+              echo "Snapshot purge process finished for namespace: $TARGET_NAMESPACE"
